@@ -463,6 +463,7 @@ pub struct Niri {
 
     pub pick_window: Option<async_channel::Sender<Option<MappedId>>>,
     pub pick_color: Option<async_channel::Sender<Option<niri_ipc::PickedColor>>>,
+    pub screenshot_stdout: Cell<Option<async_channel::Sender<Vec<u8>>>>,
 
     pub debug_draw_opaque_regions: bool,
     pub debug_draw_damage: bool,
@@ -874,6 +875,10 @@ impl State {
         // Handle commits for surfaces whose blockers cleared this cycle. This should happen before
         // layout.refresh() since this is where these surfaces handle commits.
         self.notify_blocker_cleared();
+
+        if !self.niri.screenshot_ui.is_open() {
+            self.niri.screenshot_stdout.set(None);
+        }
 
         // These should be called periodically, before flushing the clients.
         self.niri.popups.cleanup();
@@ -3042,6 +3047,7 @@ impl Niri {
 
             pick_window: None,
             pick_color: None,
+            screenshot_stdout: Cell::new(None),
 
             debug_draw_opaque_regions: false,
             debug_draw_damage: false,
@@ -6953,6 +6959,8 @@ impl Niri {
         write_to_disk: bool,
         path_arg: Option<String>,
     ) -> anyhow::Result<()> {
+        let stdout_tx = self.screenshot_stdout.take();
+
         let path = write_to_disk
             .then(|| {
                 // When given an explicit path, don't try to strftime it or create parents.
@@ -7008,6 +7016,10 @@ impl Niri {
 
             let buf: Arc<[u8]> = Arc::from(buf.into_boxed_slice());
             let _ = tx.send(buf.clone());
+
+            if let Some(stdout_tx) = stdout_tx {
+                let _ = stdout_tx.send_blocking(buf.to_vec());
+            }
 
             let mut image_path = None;
 
