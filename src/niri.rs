@@ -185,7 +185,7 @@ use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderE
 use crate::ui::hotkey_overlay::HotkeyOverlay;
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
 use crate::ui::screen_transition::{self, ScreenTransition};
-use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
+use crate::ui::screenshot_ui::{self, OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
 use crate::utils::spawning::{CHILD_DISPLAY, CHILD_ENV};
 use crate::utils::vblank_throttle::VBlankThrottle;
@@ -2260,6 +2260,42 @@ impl State {
         self.niri.output_management_state.notify_changes(new_config);
     }
 
+    pub fn open_region_select(&mut self, tx: async_channel::Sender<niri_ipc::PickedRegion>) {
+        if self.niri.is_locked() || self.niri.screenshot_ui.is_open() {
+            return;
+        }
+
+        let default_output = self
+            .niri
+            .output_under_cursor()
+            .or_else(|| self.niri.layout.active_output().cloned());
+        let Some(default_output) = default_output else {
+            return;
+        };
+
+        let outputs = self.niri.global_space.outputs().cloned();
+        let screenshots = outputs.map(|output| (output, None)).collect();
+
+        self.cancel_pointing_grabs();
+        self.niri.cancel_mru();
+
+        self.backend.with_primary_renderer(|renderer| {
+            self.niri.screenshot_ui.open(
+                renderer,
+                screenshots,
+                default_output,
+                false,
+                None,
+                screenshot_ui::Mode::Region(tx),
+            )
+        });
+
+        self.niri
+            .cursor_manager
+            .set_cursor_image(CursorImageStatus::Named(CursorIcon::Crosshair));
+        self.niri.queue_redraw_all();
+    }
+
     pub fn open_screenshot_ui(&mut self, show_pointer: bool, path: Option<String>) {
         if self.niri.is_locked() || self.niri.screenshot_ui.is_open() {
             return;
@@ -2275,10 +2311,12 @@ impl State {
 
         self.niri.update_render_elements(None);
 
-        let Some(screenshots) = self
-            .backend
-            .with_primary_renderer(|renderer| self.niri.capture_screenshots(renderer).collect())
-        else {
+        let Some(screenshots) = self.backend.with_primary_renderer(|renderer| {
+            self.niri
+                .capture_screenshots(renderer)
+                .map(|(output, screenshot)| (output, Some(screenshot)))
+                .collect()
+        }) else {
             return;
         };
 
@@ -2286,9 +2324,14 @@ impl State {
         self.cancel_pointing_grabs();
 
         self.backend.with_primary_renderer(|renderer| {
-            self.niri
-                .screenshot_ui
-                .open(renderer, screenshots, default_output, show_pointer, path)
+            self.niri.screenshot_ui.open(
+                renderer,
+                screenshots,
+                default_output,
+                show_pointer,
+                path,
+                screenshot_ui::Mode::Screenshot,
+            )
         });
 
         self.niri
@@ -2331,6 +2374,15 @@ impl State {
     }
 
     pub fn confirm_screenshot(&mut self, write_to_disk: bool) {
+        if self.niri.screenshot_ui.send_region(&self.niri.global_space) {
+            self.niri.screenshot_ui.close();
+            self.niri
+                .cursor_manager
+                .set_cursor_image(CursorImageStatus::default_named());
+            self.niri.queue_redraw_all();
+            return;
+        }
+
         let ScreenshotUi::Open { path, .. } = &mut self.niri.screenshot_ui else {
             return;
         };
@@ -4905,10 +4957,14 @@ impl Niri {
             self.screenshot_ui
                 .render_output(output, ctx.target, &mut |elem| push(elem.into()));
 
-            // Add the backdrop for outputs that were connected while the screenshot UI was open.
-            push(backdrop);
+            // Region selection draws over the live screen, carry on rendering it.
+            if !self.screenshot_ui.is_region() {
+                // Add the backdrop for outputs that were connected while the screenshot UI was
+                // open.
+                push(backdrop);
 
-            return;
+                return;
+            }
         }
 
         // Draw the hotkey overlay on top.

@@ -17,6 +17,7 @@ use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::{ExportMem, Texture as _};
+use smithay::desktop::{Space, Window};
 use smithay::input::keyboard::Keysym;
 use smithay::output::{Output, WeakOutput};
 use smithay::utils::{Buffer, Physical, Point, Rectangle, Scale, Size, Transform};
@@ -64,7 +65,16 @@ pub enum ScreenshotUi {
         clock: Clock,
         config: Rc<RefCell<Config>>,
         path: Option<String>,
+        mode: Mode,
     },
+}
+
+/// Mode for the screenshot/selection UI. This controls what is produced.
+pub enum Mode {
+    /// A screenshot made from the selection.
+    Screenshot,
+    /// Geometry of the selection. Dropping the sender means the selection was cancelled.
+    Region(async_channel::Sender<niri_ipc::PickedRegion>),
 }
 
 /// State for moving the selection (as opposed to just drawing).
@@ -90,8 +100,8 @@ pub struct OutputData {
     size: Size<i32, Physical>,
     scale: f64,
     transform: Transform,
-    // Output, screencast, screen capture.
-    screenshot: [OutputScreenshot; 3],
+    // Output, screencast, screen capture. `None` if the screen stays live.
+    screenshot: Option<[OutputScreenshot; 3]>,
     buffers: [SolidColorBuffer; 8],
     locations: [Point<i32, Physical>; 8],
     panel: Option<(TextureBuffer<GlesTexture>, TextureBuffer<GlesTexture>)>,
@@ -139,10 +149,11 @@ impl ScreenshotUi {
         &mut self,
         renderer: &mut GlesRenderer,
         // Output, screencast, screen capture.
-        screenshots: HashMap<Output, [OutputScreenshot; 3]>,
+        screenshots: HashMap<Output, Option<[OutputScreenshot; 3]>>,
         default_output: Output,
         show_pointer: bool,
         path: Option<String>,
+        mode: Mode,
     ) -> bool {
         if screenshots.is_empty() {
             return false;
@@ -209,7 +220,9 @@ impl ScreenshotUi {
                 };
                 let panel_show = render_panel_(TEXT_SHOW_P);
                 let panel_hide = render_panel_(TEXT_HIDE_P);
-                let panel = Option::zip(panel_show, panel_hide);
+                // The panel describes screenshot controls.
+                let panel = Option::zip(panel_show, panel_hide)
+                    .filter(|_| matches!(mode, Mode::Screenshot));
 
                 let data = OutputData {
                     size,
@@ -238,6 +251,7 @@ impl ScreenshotUi {
             clock: clock.clone(),
             config: config.clone(),
             path,
+            mode,
         };
 
         self.update_buffers();
@@ -266,6 +280,44 @@ impl ScreenshotUi {
             clock: clock.clone(),
             config: config.clone(),
         };
+
+        true
+    }
+
+    pub fn is_region(&self) -> bool {
+        matches!(
+            self,
+            Self::Open {
+                mode: Mode::Region(_),
+                ..
+            }
+        )
+    }
+
+    /// Sends the selected region if the UI is picking one, returns `false` otherwise.
+    pub fn send_region(&self, global_space: &Space<Window>) -> bool {
+        let Self::Open {
+            selection: (output, a, b),
+            mode: Mode::Region(tx),
+            ..
+        } = self
+        else {
+            return false;
+        };
+
+        if let Some(output_geo) = global_space.output_geometry(output) {
+            let scale = output.current_scale().fractional_scale();
+            let rect = rect_from_corner_points(*a, *b).to_f64().to_logical(scale);
+            let loc = output_geo.loc.to_f64() + rect.loc;
+
+            let _ = tx.try_send(niri_ipc::PickedRegion {
+                x: loc.x.round() as i32,
+                y: loc.y.round() as i32,
+                width: rect.size.w.round().max(1.) as u32,
+                height: rect.size.h.round().max(1.) as u32,
+                output: Some(output.name()),
+            });
+        }
 
         true
     }
@@ -684,7 +736,10 @@ impl ScreenshotUi {
             RenderTarget::Screencast => 1,
             RenderTarget::ScreenCapture => 2,
         };
-        let screenshot = &output_data.screenshot[index];
+        let Some(screenshot) = &output_data.screenshot else {
+            return;
+        };
+        let screenshot = &screenshot[index];
 
         if *show_pointer {
             if let Some(pointer) = screenshot.pointer.clone() {
@@ -713,7 +768,11 @@ impl ScreenshotUi {
         let data = &output_data[&selection.0];
         let rect = rect_from_corner_points(selection.1, selection.2);
 
-        let screenshot = &data.screenshot[0];
+        let screenshot = data
+            .screenshot
+            .as_ref()
+            .context("the screen was not captured")?;
+        let screenshot = &screenshot[0];
 
         // Composite the pointer on top if needed.
         let mut tex_rect = None;
