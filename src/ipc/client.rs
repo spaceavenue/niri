@@ -34,6 +34,7 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
         Msg::Outputs => Request::Outputs,
         Msg::FocusedWindow => Request::FocusedWindow,
         Msg::FocusedOutput => Request::FocusedOutput,
+        Msg::PickRegion => Request::PickRegion,
         Msg::PickWindow => Request::PickWindow,
         Msg::PickColor => Request::PickColor,
         Msg::ScreenshotStdout { target } => Request::ScreenshotStdout {
@@ -297,6 +298,23 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                 print_output(output)?;
             } else {
                 println!("No output is focused.");
+            }
+        }
+        Msg::PickRegion => {
+            let Response::PickedRegion(region) = response else {
+                bail!("unexpected response: expected PickedRegion, got {response:?}");
+            };
+
+            if json {
+                let region = serde_json::to_string(&region).context("error formatting response")?;
+                println!("{region}");
+                return Ok(());
+            }
+
+            if let Some(region) = region {
+                println!("{region}");
+            } else {
+                bail!("selection cancelled.");
             }
         }
         Msg::PickWindow => {
